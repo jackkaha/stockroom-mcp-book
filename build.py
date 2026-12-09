@@ -125,8 +125,14 @@ class InlineParser:
         text = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", text)
         text = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", text)
 
-        for i, fragment in enumerate(self.store):
-            text = text.replace("\x00%d\x00" % i, fragment)
+        # Restore in reverse order: a fragment stashed later (e.g. a link)
+        # can contain placeholders stashed earlier (e.g. inline code inside
+        # the link label). Restoring highest-first exposes those inner
+        # placeholders in the text before their own turn comes; ascending
+        # order leaked them verbatim (found Dec 10, 2026: 213 leaked
+        # placeholders in the issues-index links).
+        for i in range(len(self.store) - 1, -1, -1):
+            text = text.replace("\x00%d\x00" % i, self.store[i])
         return text
 
 
