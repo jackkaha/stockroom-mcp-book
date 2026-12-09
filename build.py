@@ -14,6 +14,10 @@ Converter (Python stdlib only, no dependencies):
   - GFM tables (header + separator row, with :-- / --: / :-: alignment)
   - unordered and ordered lists (nested by indent, blank-line tolerant)
   - [links](url) (external links get target=_blank) and bare URLs
+  - ![alt](src) images (a lone image paragraph plus a following
+    "*Figure: ...*" caption paragraph merge into one <figure>)
+  - raw HTML blocks (lines starting with <tag ...>, e.g. <figure> /
+    <video>), passed through verbatim for embedded media
   - blockquotes (> ...), horizontal rules (---)
   - full UTF-8 (en-dash, arrows, etc.)
 
@@ -79,6 +83,15 @@ class InlineParser:
         # `inline code`
         text = re.sub(r"`([^`]+)`",
                       lambda m: self.stash("<code>%s</code>" % m.group(1)),
+                      text)
+
+        # ![alt](src) -- images (must run before the link rule, or the
+        # link regex would eat the [alt](src) part and leave a stray !)
+        text = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)",
+                      lambda m: self.stash(
+                          '<img src="%s" alt="%s" loading="lazy">'
+                          % (html.escape(m.group(2).strip(), quote=True),
+                             html.escape(m.group(1), quote=True))),
                       text)
 
         # [label](url) -- label may itself carry inline markup
@@ -202,12 +215,17 @@ def _parse_list(lines, i):
 
 _HEADING_RE = re.compile(r"^(#{1,4})\s+(.*)$")
 _FENCE_RE = re.compile(r"^```(\w*)\s*$")
+_RAW_HTML_RE = re.compile(r"^<[a-zA-Z][^>]*>")
+_IMG_LINE_RE = re.compile(
+    r"^!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)$")
 
 
 def _starts_block(line, next_line=None):
     if not line.strip():
         return False
     if _HEADING_RE.match(line) or _FENCE_RE.match(line):
+        return True
+    if _RAW_HTML_RE.match(line.strip()):
         return True
     if line.strip() in ("---", "***"):
         return True
@@ -249,6 +267,23 @@ def parse_blocks(lines):
             blocks.append({"type": "heading", "level": len(m.group(1)),
                            "text": m.group(2).strip()})
             i += 1
+            continue
+
+        if _RAW_HTML_RE.match(line.strip()):
+            # raw HTML block (figures / videos): pass through verbatim.
+            # Collect until the matching close tag, or a blank line.
+            tag_m = re.match(r"^<\s*([a-zA-Z][a-zA-Z0-9]*)", line.strip())
+            tag = tag_m.group(1).lower() if tag_m else None
+            buf = [line.rstrip()]
+            i += 1
+            if tag and ("</%s>" % tag) not in buf[0]:
+                while i < len(lines) and lines[i].strip():
+                    buf.append(lines[i].rstrip())
+                    if ("</%s>" % tag) in lines[i]:
+                        i += 1
+                        break
+                    i += 1
+            blocks.append({"type": "raw", "text": "\n".join(buf)})
             continue
 
         if line.strip() in ("---", "***"):
@@ -313,6 +348,14 @@ def render_block(block, headings):
     """Render one block to HTML. Headings are recorded (level, slug,
     plain text) for the TOC and chapter splitting."""
     t = block["type"]
+    if t == "raw":
+        return block["text"]
+    if t == "figure":
+        return ('<figure class="media"><img src="%s" alt="%s" loading="lazy">'
+                '<figcaption>%s</figcaption></figure>'
+                % (html.escape(block["src"], quote=True),
+                   html.escape(block["alt"], quote=True),
+                   inline(block["caption"])))
     if t == "para":
         return "<p>%s</p>" % inline(block["text"])
     if t == "hr":
@@ -392,6 +435,30 @@ def main():
         j += 1
 
     blocks = parse_blocks(lines[j:])
+
+    # merge a lone-image paragraph with a following "*Figure: ...*"
+    # caption paragraph into one figure block (caption -> <figcaption>)
+    merged = []
+    k = 0
+    while k < len(blocks):
+        b = blocks[k]
+        if (b["type"] == "para"
+                and _IMG_LINE_RE.match(b["text"].strip())
+                and k + 1 < len(blocks)
+                and blocks[k + 1]["type"] == "para"
+                and blocks[k + 1]["text"].strip().startswith("*Figure:")):
+            m = _IMG_LINE_RE.match(b["text"].strip())
+            cap = blocks[k + 1]["text"].strip()
+            if cap.startswith("*") and cap.endswith("*"):
+                cap = cap[1:-1]
+            merged.append({"type": "figure", "alt": m.group(1),
+                           "src": m.group(2), "caption": cap})
+            k += 2
+            continue
+        merged.append(b)
+        k += 1
+    blocks = merged
+
     headings = {"used": set(), "list": []}
     rendered = [render_block(b, headings) for b in blocks]
 
